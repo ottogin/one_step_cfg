@@ -180,11 +180,20 @@ class CleanLagrangeLoss:
                 if self._sc is None:
                     self._sc = torch.zeros(3, dtype=torch.float64, device=dev)
                 if self.win_step >= c['settle_steps'] and m.any():
-                    Ru = (images[m].float() - Du[m]).flatten(1).double()
-                    Gd = (D.detach()[m].float() - Du[m]).flatten(1).double()
-                    self._sc[0] += (Ru * Ru).sum()
-                    self._sc[1] += (Ru * Gd).sum()
-                    self._sc[2] += (Gd * Gd).sum()
+                    s_flat = sigma.flatten()[m].double()
+                    in_grid = (s_flat >= 0.002) & (s_flat <= 80.0)
+                    if in_grid.any():
+                        s_g = s_flat[in_grid]
+                        ls_g = s_g.log()
+                        # Importance-weight from training log-normal to EDM Heun schedule p(log sigma) ~ sigma^(1/7)
+                        log_iw = (1.0 / 7.0) * ls_g + 0.5 * ((ls_g - c['P_mean']) / c['P_std']) ** 2
+                        log_iw0 = 0.5 * (c['P_mean'] / c['P_std']) ** 2
+                        iw = (log_iw - log_iw0).exp().clamp(max=10.0)
+                        Ru = (images[m][in_grid].float() - Du[m][in_grid]).flatten(1).double()
+                        Gd = (D.detach()[m][in_grid].float() - Du[m][in_grid]).flatten(1).double()
+                        self._sc[0] += (iw * (Ru * Ru).sum(1)).sum()
+                        self._sc[1] += (iw * (Ru * Gd).sum(1)).sum()
+                        self._sc[2] += (iw * (Gd * Gd).sum(1)).sum()
                 self.win_step += 1
                 if self.win_step >= c['win_steps']:
                     sc = self._sc.clone()

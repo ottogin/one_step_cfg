@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+runs/
+results/
+*.pt
+*.pkl
+*.npy
+*.npz
+*.jsonl
+*.out
+*.err

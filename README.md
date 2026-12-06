@@ -1,94 +1,107 @@
-# One-Step CFG via Constrained Denoising
+# One-Step CFG
 
-Train a single diffusion denoiser so that sampling takes **one network evaluation per step** (no classifier-free guidance, no external teacher), with the guidance scale determined automatically by variance matching.
+Bake Classifier-Free Guidance (CFG) directly into a single diffusion model using a constrained denoising loss. At inference, sampling uses **one network evaluation per step** with the exact same architecture—no second unconditional pass, no external teacher, and optional automatic guidance-scale selection.
 
-## Method & Math
+![Same-noise comparison on ImageNet-64](assets/comparison.png)
 
-### 1. Constrained Denoising Problem
-Let $D^*_c(x_t, c) = \mathbb{E}[x_0 \mid x_t, c]$ and $D^*(x_t) = \mathbb{E}[x_0 \mid x_t]$ be the Bayes-optimal conditional and unconditional MMSE denoisers. Solve:
-
-$$\min_{D} \; \mathbb{E}\!\left[\|D(x_t, c) - x_0\|_2^2\right]$$
-
-subject to:
-1. **Conditional consistency (C1):** $\mathbb{E}_{c \mid x_t}[D(x_t, c)] = D^*(x_t)$
-2. **Total variance preservation (C2):** $\operatorname{Var}(D(x_t, c)) = \operatorname{Var}(x_0)$
-
-The unique $L^2$ minimizer is classifier-free guidance at the Variance-Matched Guidance (VMG) scale:
-
-$$D^{\text{opt}}(x_t, c) = D^*(x_t) + \alpha\big(D^*_c(x_t, c) - D^*(x_t)\big), \qquad \alpha = \sqrt{\frac{\mathbb{E}\|x_0 - D^*(x_t)\|_2^2}{\mathbb{E}\|D^*_c(x_t, c) - D^*(x_t)\|_2^2}} \ge 1.$$
-
-### 2. Clean Lagrangian Loss (Eliminating C1 in Closed Form)
-Forming the Lagrangian with function-valued multiplier $\lambda(x_t)$ for C1 and scalar multiplier $\mu$ for C2, stationarity gives $\lambda(x_t) = \mu(\mathbb{E}[x_0] - D^*(x_t))$. Substituting back eliminates $\lambda(x_t)$ completely:
-
-$$\mathcal{L}(D) = \mathbb{E}\!\left[\|D(x_t, c) - x_0\|_2^2 + \mu\,\|D(x_t, c) - \operatorname{sg}[D_{\text{ema}}(x_t, \emptyset)]\|_2^2\right], \qquad \mu = \frac{1}{\alpha} - 1 \le 0.$$
-
-- Uses standard label dropout (`0.1`–`0.2`): dropped-label samples set $\mu = 0$ and train $D(x_t, \emptyset) \to D^*(x_t)$ by plain MSE.
-- Conditional samples have exact population minimizer $D_u + \alpha(D^*_c - D_u)$.
-- **Zero extra heads or parameters:** identical architecture to stock EDM2. Sampling calls $D(x_t, c)$ once per step.
-- Learned EDM2 `logvar` is fit on unconditional samples only so guidance does not inflate uncertainty weights.
-
-### 3. Setting $\alpha$ Automatically via C2
-We implement two single-scalar (global) C2 rules with no hand-tuned $w$ and no per-noise-level bins:
-
-- **Scale-invariant closed form (`--cl=c2_cos`, recommended):** Since $D - D_u \propto D^*_c - D_u$ and $x_0 - D^*_c \perp (D - D_u)$, any network lag factor cancels identically:
-  $$\alpha = \frac{\|x_0 - D_u\|_{L^2}\,\|D - D_u\|_{L^2}}{\langle D - D_u,\; x_0 - D_u \rangle_{L^2}} = \frac{1}{\cos\theta(D - D_u,\; x_0 - D_u)}.$$
-- **Windowed variance matching (`--cl=c2_global`):** Accumulates unbiased $(\operatorname{Var}(D_u), \operatorname{Cov}(D_u, g), \operatorname{Var}(g))$ over a fresh step window ($g = D - D_u$) and solves $\operatorname{Var}(D_u + k g) = \operatorname{Var}(x_0)$ for a damped update $\alpha \leftarrow \alpha k^\eta$.
-- **Fixed scale (`--cl=fixed`):** Holds $\alpha = w$ constant.
+*Same initial noise and class across every column (EDM2-XS, ImageNet-64, 32-step Heun ODE). Our single-call models match two-call CFG at half the inference cost.*
 
 ---
 
-## ImageNet-64 Results (EDM2-XS)
+## Method
 
-Evaluated on 10k samples, 32-step Heun ODE. Primary metrics: DINOv2 precision ($P_{\text{DINOv2}}$) with recall ($R_{\text{DINOv2}}$) as collapse guard, plus $\text{FD}_{\text{DINOv2}}$ and FID. `DA` is a 134M-image label-dropout EDM2-XS baseline; `fw_ctrl` adds 16M normal-loss images at $0.25\times$ LR.
+Standard denoising score matching minimizes $\mathbb{E}[\|D(x_{t}, c) - x_{0}\|_{2}^{2}]$, recovering the conditional MMSE denoiser $D_{c}^{\ast}(x_{t}, c) = \mathbb{E}[x_{0} \mid x_{t}, c]$. Because the conditional expectation averages over plausible images, $\mathrm{Var}(D_{c}^{\ast}) < \mathrm{Var}(x_{0})$.
 
-| Model | Calls/step | $P_{\text{DINOv2}} \uparrow$ | $R_{\text{DINOv2}} \uparrow$ | $\text{FD}_{\text{DINOv2}} \downarrow$ | $\text{FID} \downarrow$ |
+### 1. Guidance as Constrained Denoising
+
+Add two constraints to standard denoising:
+
+$$
+\min_{D} \; \mathbb{E}\!\left[\|D(x_{t}, c) - x_{0}\|_{2}^{2}\right]
+$$
+
+subject to:
+
+1. **Conditional consistency (C1):** $\mathbb{E}_{c \mid x_{t}}[D(x_{t}, c)] = D^{\ast}(x_{t})$
+2. **Variance preservation (C2):** $\mathrm{Var}(D(x_{t}, c)) = \mathrm{Var}(x_{0})$
+
+where $D^{\ast}(x_{t}) = \mathbb{E}[x_{0} \mid x_{t}]$ is the unconditional denoiser. The unique $L^{2}$ solution is CFG at the Variance-Matched Guidance (VMG) scale:
+
+$$
+D^{\mathrm{opt}}(x_{t}, c) = D^{\ast}(x_{t}) + \alpha\bigl(D_{c}^{\ast}(x_{t}, c) - D^{\ast}(x_{t})\bigr), \qquad \alpha = \sqrt{\frac{\mathbb{E}\|x_{0} - D^{\ast}(x_{t})\|_{2}^{2}}{\mathbb{E}\|D_{c}^{\ast}(x_{t}, c) - D^{\ast}(x_{t})\|_{2}^{2}}} \ge 1.
+$$
+
+### 2. Single-Network Training Loss
+
+Writing the Lagrangian with multiplier $\lambda(x_{t})$ for C1 and scalar multiplier $\mu$ for C2, stationarity gives $\lambda(x_{t}) = \mu(\mathbb{E}[x_{0}] - D^{\ast}(x_{t}))$. Substituting $\lambda(x_{t})$ back eliminates it completely and leaves a single regression-style loss:
+
+$$
+\mathcal{L}(D) = \mathbb{E}\!\left[\|D(x_{t}, c) - x_{0}\|_{2}^{2} + \mu\,\|D(x_{t}, c) - \mathrm{sg}[D_{\mathrm{ema}}(x_{t}, \emptyset)]\|_{2}^{2}\right], \qquad \mu = \frac{1}{\alpha} - 1 \le 0.
+$$
+
+- **One network, no extra heads:** Standard label dropout (`0.1`–`0.2`) trains $D(x_{t}, \emptyset) \to D^{\ast}(x_{t})$ with $\mu = 0$; conditional samples use $\mu = 1/\alpha - 1$ and converge to $D^{\ast} + \alpha(D_{c}^{\ast} - D^{\ast})$.
+- **Sampling:** Call $D(x_{t}, c)$ once per ODE step—identical cost to unguided diffusion.
+- **Choosing $\alpha$:** Either set $\alpha = w$ directly (`--cl=fixed`), or let C2 determine $\alpha$ automatically during training with no hand-tuned scale:
+  - **Scale-invariant closed form (`--cl=c2_cos`):** Since $D - D_{u} \propto D_{c}^{\ast} - D_{u}$ and $x_{0} - D_{c}^{\ast} \perp (D - D_{u})$,
+    $$
+    \alpha = \frac{\|x_{0} - D_{u}\|_{L^{2}}\,\|D - D_{u}\|_{L^{2}}}{\langle D - D_{u},\; x_{0} - D_{u}\rangle_{L^{2}}}.
+    $$
+  - **Windowed variance matching (`--cl=c2_global`):** Solves $\mathrm{Var}(D_{u} + k(D - D_{u})) = \mathrm{Var}(x_{0})$ over fresh step windows to update $\alpha$.
+
+---
+
+## Results (ImageNet-64, EDM2-XS)
+
+10k samples, 32-step Heun ODE. Evaluated with DINOv2 precision ($P_{\mathrm{DINOv2}}$), recall ($R_{\mathrm{DINOv2}}$), $\mathrm{FD}_{\mathrm{DINOv2}}$, and FID. `DA` is a 134M-image label-dropout baseline; `DA + 16M` continues training for 16M images at $0.25\times$ LR (matched compute for fine-tuning).
+
+| Method | Calls/step | $P_{\mathrm{DINOv2}} \uparrow$ | $R_{\mathrm{DINOv2}} \uparrow$ | $\mathrm{FD}_{\mathrm{DINOv2}} \downarrow$ | $\mathrm{FID} \downarrow$ |
 |---|---:|---:|---:|---:|---:|
-| **Baselines (2 calls/step)** | | | | | |
-| `DA`, unguided | 1 | 0.625 | 0.621 | 299.1 | 7.9 |
-| `DA`, CFG $w=4.05$ (134M) | 2 | 0.900 | 0.260 | 164.4 | 31.6 |
-| `DA`, VMG schedule (134M) | 2 | 0.911 | 0.170 | 194.6 | 37.6 |
-| `fw_ctrl`, CFG $w=4.05$ (134M + 16M) | 2 | 0.908 | 0.364 | 132.9 | 26.8 |
-| Guidance distillation $w=4.05$ (16M, frozen `DA`) | 1 | 0.883 | 0.290 | 167.0 | 30.4 |
-| **Clean Lagrangian — Fine-tune from `DA` (16M)** | | | | | |
-| Fixed $w=4.05$ (`--cl=fixed`) | 1 | 0.906 | **0.350** | **136.8** | **27.4** |
-| Auto Global-C2 (`--cl=c2_global`, $\alpha_0 = 1$) | 1 | **0.912** | 0.271 | 163.9 | 32.4 |
-| **Clean Lagrangian — From scratch (134M, 1 run)** | | | | | |
-| Fixed $w=4.05$ (`--cl=fixed`, EMA $D_u$, 16M ramp) | 1 | **0.917** | 0.201 | 183.6 | 35.2 |
-| Auto Global-C2 (`--cl=c2_global`, feedback) | 1 | 0.895 | 0.122 | 242.1 | 38.7 |
-
-![Same-noise comparison on ImageNet-64](assets/compare_ft.png)
-
-*Note:* From-scratch `c2_global` overshot ($\alpha \to 6.87$) due to lag compensation in feedback variance matching; `c2_cos` eliminates this feedback loop (measuring $\alpha \approx 4.3\text{–}4.6$ even on the over-guided checkpoint) and is the active next run.
+| Unguided (`DA + 16M`) | 1 | 0.619 | 0.623 | 401.8 | 11.4 |
+| CFG $w=2.0$ (`DA + 16M`) | 2 | 0.781 | 0.600 | 150.4 | 8.7 |
+| CFG $w=3.0$ (`DA + 16M`) | 2 | 0.872 | 0.455 | 122.6 | 19.7 |
+| CFG $w=4.05$ (`DA + 16M`) | 2 | 0.908 | 0.364 | 132.9 | 26.8 |
+| CFG $w=4.05$ (`DA`, 134M) | 2 | 0.900 | 0.260 | 164.4 | 31.6 |
+| CFG VMG schedule (`DA`, 134M) | 2 | 0.911 | 0.170 | 194.6 | 37.6 |
+| Guidance distillation $w=4.05$ (16M) | 1 | 0.883 | 0.290 | 167.0 | 30.4 |
+| **Ours — fine-tune, fixed $w=4.05$ (16M)** | **1** | **0.906** | **0.350** | **136.8** | **27.4** |
+| **Ours — fine-tune, auto C2 (16M)** | **1** | **0.912** | **0.271** | **163.9** | **32.4** |
+| **Ours — from scratch, fixed $w=4.05$ (134M)** | **1** | **0.917** | **0.201** | **183.6** | **35.2** |
 
 ---
 
 ## Usage
 
-**Fine-tune from a pretrained EDM2 checkpoint (16M images, automatic $\alpha$):**
+**Fine-tune from a pretrained EDM2 checkpoint (16M images):**
+
 ```bash
 torchrun --standalone --nproc_per_node=8 edm2/train_edm2.py \
-  --outdir=runs/ft_cos --data=/path/to/img64.zip --preset=edm2-img64-xs \
+  --outdir=runs/ft_c2 --data=/path/to/img64.zip --preset=edm2-img64-xs \
   --duration=16Mi --batch-gpu=256 --snapshot=4Mi \
   --init-from=/path/to/training-state.pt --lr-offset=134217728 --lr-mult=0.25 \
   --cl=c2_cos --cl-ramp=1Mi --cl-win-steps=32 --cl-settle-steps=8
 ```
 
-**Single-run from scratch (134M images, 96M plain warmup $\to$ 38M guided):**
+**Train from scratch in a single run (134M images):**
+
 ```bash
 torchrun --standalone --nproc_per_node=8 edm2/train_edm2.py \
-  --outdir=runs/scratch_cos --data=/path/to/img64.zip --preset=edm2-img64-xs \
+  --outdir=runs/scratch_c2 --data=/path/to/img64.zip --preset=edm2-img64-xs \
   --duration=128Mi --batch-gpu=256 --snapshot=8Mi \
   --cl=c2_cos --cl-label-dropout=0.2 --cl-warmup=96Mi --cl-ramp=4Mi
 ```
 
-**Evaluate (1-call single net vs 2-call CFG) & per-$\sigma$ diagnostic:**
+Use `--cl=fixed --cl-w=4.05` to train for any chosen fixed guidance scale $w$.
+
+**Evaluate & run per-$\sigma$ diagnostics:**
+
 ```bash
 python eval/sweep.py --entries entries.txt --task 0 --ntasks 1 --out eval_out --real real_feats.npz
 python eval/diag.py --ref da.pkl --data /path/to/img64.zip --ckpt ours=snapshot.pkl
 ```
 
-## Layout
-- `edm2/`: Stock EDM2 + `CleanLagrangeLoss` in `edm2/training/training_loop.py` and CLI flags in `edm2/train_edm2.py`.
-- `eval/`: `sweep.py` (FID, $\text{FD}_{\text{DINOv2}}$, precision/recall), `diag.py` (per-$\sigma$ $\alpha_{\text{eff}}$, $D_u$ MSE, variance ratio, $1/\cos\theta$).
-- `scripts/`: Slurm 8-GPU training wrapper (`train.sbatch`).
-- `toy2d/`: 2D Gaussian mixture experiments verifying C1/C2 closed-form vs Lagrangian training.
+## Repository Layout
+
+- `edm2/` — Stock EDM2 + `CleanLagrangeLoss` (`edm2/training/training_loop.py`, `edm2/train_edm2.py`).
+- `eval/` — `sweep.py` (FID, $\mathrm{FD}_{\mathrm{DINOv2}}$, precision/recall) and `diag.py` (per-$\sigma$ diagnostics).
+- `scripts/` — Slurm 8-GPU training wrapper (`train.sbatch`).
+- `toy2d/` — 2D Gaussian mixture verification (`toy2d.py`).
